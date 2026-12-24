@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><title>밸런스 시뮬레이션</title></head>
+<body><p>개발자 콘솔에서 <code>await matrix(24, 10)</code>을 실행하면 덱 상성표가 나옵니다. (판 수, 생각 깊이. 깊이 0은 빠른 AI)</p>
+<script src="../js/cards.js"></script><script src="../js/engine.js"></script><script src="../js/ai.js"></script>
+<script>
+/* 일감을 스레드 수만큼 나눠 동시에 돌린다 */
+function run(jobs, samples, patch, threads) {
+  threads = threads || 4;
+  const parts = Array.from({ length: threads }, () => []);
+  jobs.forEach(j => { for (let t = 0; t < threads; t++) { const n = Math.floor(j.n / threads / 2) * 2 + (t < Math.round((j.n - Math.floor(j.n / threads / 2) * 2 * threads) / 2) ? 2 : 0); if (n > 0) parts[t].push({ ...j, n }); } });
+  return Promise.all(parts.map(p => new Promise((ok, no) => {
+    const w = new Worker('sim-worker.js'); w.onmessage = e => { w.terminate(); ok(e.data); }; w.onerror = no; w.postMessage({ jobs: p, samples, patch });
+  }))).then(rs => { const out = {}; rs.forEach(r => Object.keys(r).forEach(k => { const o = out[k] = out[k] || { w: 0, l: 0, d: 0, round: 0, empty: 0, first: 0, n: 0 }; Object.keys(o).forEach(f => { o[f] += r[k][f]; }); })); return out; });
+}
+async function matrix(n, samples, decks, patch) {
+  decks = decks || AD.DECKS; const jobs = [], t0 = performance.now();
+  for (let i = 0; i < decks.length; i++) for (let j = i; j < decks.length; j++) jobs.push({ key: i + '-' + j, a: decks[i].cards, b: decks[j].cards, n });
+  const r = await run(jobs, samples, patch), rows = decks.map(() => decks.map(() => 0)), all = { round: 0, empty: 0, first: 0, d: 0, n: 0 };
+  Object.keys(r).forEach(k => { const [i, j] = k.split('-').map(Number), x = r[k]; rows[i][j] = Math.round((x.w + x.d / 2) / x.n * 100); rows[j][i] = i === j ? rows[i][j] : 100 - rows[i][j]; Object.keys(all).forEach(f => { all[f] += x[f]; }); });
+  return { table: decks.map((d, i) => d.id.padEnd(9) + rows[i].map(x => String(x).padStart(4)).join('') + '  avg ' + Math.round(rows[i].reduce((a, b, j) => a + (i === j ? 0 : b), 0) / (decks.length - 1))),
+    games: all.n, rounds: +(all.round / all.n).toFixed(1), deckOut: Math.round(all.empty / all.n * 100) + '%', firstWins: Math.round(all.first / (all.n - all.d) * 100) + '%', draws: +(all.d / all.n * 100).toFixed(1) + '%', sec: Math.round((performance.now() - t0) / 1000) };
+}
+/* 무작위 덱끼리 붙여 카드 한 장이 승률을 몇 %p 바꾸는지 회귀로 구한다 */
+function randomDeck() {
+  const want = { atk: 11 + Math.floor(Math.random() * 5), def: 6 + Math.floor(Math.random() * 4), fld: Math.floor(Math.random() * 4) }; want.mag = 30 - want.atk - want.def - want.fld;
+  const d = [], n = {};
+  for (const t of Object.keys(want)) { const pool = AD.CARDS.filter(c => c.type === t); let k = 0, guard = 0; while (k < want[t] && guard++ < 500) { const c = pool[Math.floor(Math.random() * pool.length)]; const m = Math.min(1 + Math.floor(Math.random() * 3), want[t] - k, 3 - (n[c.line] || 0)); for (let i = 0; i < m; i++) { d.push(c.id); n[c.line] = (n[c.line] || 0) + 1; k++; } } }
+  return d.length === 30 ? d : randomDeck();
+}
+async function cardPower(games, samples, patch) {
+  const t0 = performance.now(), jobs = [], ids = AD.CARDS.map(c => c.id), K = ids.length;
+  for (let i = 0; i < games / 2; i++) jobs.push({ key: 'g' + i, a: randomDeck(), b: randomDeck(), n: 2 });
+  const parts = [0, 1, 2, 3].map(t => jobs.filter((_, i) => i % 4 === t));
+  const rs = await Promise.all(parts.map(p => new Promise(ok => { const w = new Worker('sim-worker.js'); w.onmessage = e => { w.terminate(); ok(e.data); }; w.postMessage({ jobs: p, samples, patch }); })));
+  const res = Object.assign({}, ...rs), A = Array.from({ length: K }, () => new Float64Array(K + 1)), all = { round: 0, empty: 0, n: 0 };
+  jobs.forEach(j => { const r = res[j.key], x = new Float64Array(K); j.a.forEach(id => x[ids.indexOf(id)]++); j.b.forEach(id => x[ids.indexOf(id)]--); const y = (r.w - r.l) / r.n; for (let a = 0; a < K; a++) if (x[a]) { for (let b = 0; b < K; b++) A[a][b] += x[a] * x[b]; A[a][K] += x[a] * y; } all.round += r.round; all.empty += r.empty; all.n += r.n; });
+  for (let a = 0; a < K; a++) A[a][a] += 6;
+  for (let a = 0; a < K; a++) { let m = a; for (let b = a + 1; b < K; b++) if (Math.abs(A[b][a]) > Math.abs(A[m][a])) m = b; [A[a], A[m]] = [A[m], A[a]]; for (let b = 0; b < K; b++) if (b !== a) { const f = A[b][a] / A[a][a]; if (f) for (let c = a; c <= K; c++) A[b][c] -= f * A[a][c]; } }
+  const v = ids.map((id, i) => ({ id, n: AD.card[id].name, r: AD.card[id].r, p: A[i][K] / A[i][i] * 50 })), mean = v.reduce((s, x) => s + x.p, 0) / K;
+  v.forEach(x => { x.p = +(x.p - mean).toFixed(1); }); v.sort((a, b) => b.p - a.p);
+  return { list: v.map(x => (x.p > 0 ? '+' : '') + x.p + ' ' + x.id + ' ' + x.n + ' ' + x.r), rounds: +(all.round / all.n).toFixed(1), deckOut: Math.round(all.empty / all.n * 100) + '%', games: all.n, sec: Math.round((performance.now() - t0) / 1000) };
+}
+</script></body></html>
